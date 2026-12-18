@@ -1,0 +1,294 @@
+name: TV Buddy Portable
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  frontend:
+    name: Build embedded frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - run: pnpm --dir frontend install --frozen-lockfile
+      - run: pnpm --dir frontend build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  checks:
+    name: Rust format, lint, tests and CLI checks
+    needs: frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-targets
+      - run: cargo test --locked --all-targets
+      - run: cargo build --locked
+      - run: bash scripts/smoke-cli.sh
+
+  build:
+    name: Package ${{ matrix.platform }} (native smoke tested)
+    needs: [frontend, checks]
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      # Standard public-repository labels verified against:
+      # https://docs.github.com/en/actions/reference/runners/github-hosted-runners
+      # All targets are native, including Windows ARM64 (no build-only exception).
+      matrix:
+        include:
+          - runner: windows-2022
+            platform: windows-amd64
+            target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            platform: windows-arm64
+            target: aarch64-pc-windows-msvc
+          - runner: ubuntu-24.04
+            platform: linux-amd64
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+            target: aarch64-unknown-linux-musl
+          - runner: macos-15-intel
+            platform: macos-amd64
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            platform: macos-arm64
+            target: aarch64-apple-darwin
+    env:
+      TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install native musl toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Set safe build version
+        shell: python
+        run: |
+          import os, re
+          if os.environ['GITHUB_REF'].startswith('refs/tags/'):
+              version = os.environ['GITHUB_REF_NAME'].removeprefix('v')
+          else:
+              version = 'dev-' + os.environ['GITHUB_SHA'][:12]
+          if not re.fullmatch(r'[0-9A-Za-z][0-9A-Za-z._-]{0,99}', version):
+              raise SystemExit('Unsupported version: use only ASCII letters, digits, dots, underscores and hyphens')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as f:
+              f.write(f'TV_BUDDY_VERSION={version}\n')
+      - name: Build server with embedded frontend
+        shell: python
+        run: |
+          import os, subprocess
+          subprocess.run(['cargo', 'build', '--locked', '--release', '--target', os.environ['TARGET']], check=True)
+      - name: Package, verify architecture and smoke test extracted binary
+        shell: python
+        run: |
+          import hashlib, os, pathlib, shutil, struct, subprocess, tarfile, tempfile, time
+          import urllib.error, urllib.request, zipfile
+
+          target = os.environ['TARGET']
+          platform = os.environ['PLATFORM']
+          version = os.environ['TV_BUDDY_VERSION']
+          windows = platform.startswith('windows-')
+          arm = platform.endswith('-arm64')
+          exe = 'tv-buddy.exe' if windows else 'tv-buddy'
+          source = pathlib.Path('target') / target / 'release' / exe
+          data = source.read_bytes()
+          if windows:
+              assert data[:2] == b'MZ', 'Not a PE binary'
+              pe = struct.unpack_from('<I', data, 0x3c)[0]
+              assert data[pe:pe + 4] == b'PE\0\0'
+              assert struct.unpack_from('<H', data, pe + 4)[0] == (0xaa64 if arm else 0x8664)
+          elif platform.startswith('linux-'):
+              assert data[:6] == b'\x7fELF\x02\x01', 'Not little-endian ELF64'
+              assert struct.unpack_from('<H', data, 18)[0] == (183 if arm else 62)
+              offset = struct.unpack_from('<Q', data, 32)[0]
+              size, count = struct.unpack_from('<HH', data, 54)
+              for index in range(count):
+                  assert struct.unpack_from('<I', data, offset + index * size)[0] != 3, 'Dynamic PT_INTERP found'
+          else:
+              assert data[:4] == b'\xcf\xfa\xed\xfe', 'Not little-endian Mach-O 64'
+              assert struct.unpack_from('<I', data, 4)[0] == (0x100000c if arm else 0x1000007)
+
+          name = f'tv-buddy-{version}-{platform}'
+          out = pathlib.Path('out')
+          stage = out / name
+          stage.mkdir(parents=True)
+          shutil.copy2(source, stage / exe)
+          (stage / exe).chmod(0o755)
+          for document in ('LICENSE', 'README.md'):
+              shutil.copy2(document, stage / document)
+          if platform.startswith('linux-'):
+              for service in ('tv-buddy.service', 'tv-buddy.openrc'):
+                  shutil.copy2(pathlib.Path('packaging') / service, stage / service)
+              for script in ('install.sh', 'packaging/tv-buddy.sh'):
+                  text = pathlib.Path(script).read_text(encoding='utf-8')
+                  text = text.replace('TV_BUDDY_REPO:-HasonHuang/TV-Buddy',
+                                      'TV_BUDDY_REPO:-' + os.environ['GITHUB_REPOSITORY'])
+                  dest = stage / pathlib.Path(script).name
+                  dest.write_text(text, encoding='utf-8', newline='\n')
+                  dest.chmod(0o755)
+          if windows:
+              archive = out / (name + '.zip')
+              with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as z:
+                  for item in stage.iterdir():
+                      z.write(item, f'{name}/{item.name}')
+          else:
+              archive = out / (name + '.tar.gz')
+              with tarfile.open(archive, 'w:gz') as tar:
+                  tar.add(stage, arcname=name)
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          pathlib.Path(str(archive) + '.sha256').write_text(
+              f'{digest}  {archive.name}\n', encoding='ascii')
+
+          with tempfile.TemporaryDirectory(prefix='tv-buddy-smoke-') as tmp:
+              work = pathlib.Path(tmp)
+              if windows:
+                  with zipfile.ZipFile(archive) as z:
+                      z.extractall(work)
+              else:
+                  with tarfile.open(archive) as tar:
+                      tar.extractall(work, filter='data')
+              root = work / name
+              for required in (exe, 'LICENSE', 'README.md'):
+                  assert (root / required).is_file(), f'Missing {required}'
+              binary = str(root / exe)
+              result = subprocess.run([binary, 'version'], cwd=work, check=True,
+                                      capture_output=True, text=True, timeout=30)
+              print(result.stdout)
+              assert version in result.stdout, 'Embedded version mismatch'
+              db = str(work / 'smoke.db')
+              subprocess.run([binary, 'config', 'set', 'server.bind',
+                              '"127.0.0.1:19876"', '--db', db],
+                             cwd=work, check=True, timeout=30)
+              log_path = work / 'server.log'
+              with log_path.open('w', encoding='utf-8') as log:
+                  process = subprocess.Popen([binary, db], cwd=work, stdout=log, stderr=subprocess.STDOUT)
+                  try:
+                      opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                      deadline = time.monotonic() + 60
+                      while True:
+                          if process.poll() is not None:
+                              raise RuntimeError('Server exited before health check')
+                          try:
+                              with opener.open('http://127.0.0.1:19876/api/health', timeout=2) as response:
+                                  assert response.status == 200
+                                  assert response.read().strip() == b'ok', 'Unexpected health body'
+                              # Confirm the downloaded frontend was actually embedded.
+                              with opener.open('http://127.0.0.1:19876/page/panel', timeout=5) as response:
+                                  assert b'<html' in response.read().lower(), 'Embedded frontend missing'
+                              break
+                          except (urllib.error.URLError, TimeoutError):
+                              if time.monotonic() >= deadline:
+                                  raise RuntimeError('Health check timed out')
+                              time.sleep(1)
+                      print(f'{platform}: version, /api/health and embedded frontend passed')
+                  finally:
+                      process.terminate()
+                      try:
+                          process.wait(timeout=10)
+                      except subprocess.TimeoutExpired:
+                          process.kill()
+                          process.wait(timeout=10)
+              # Do not print startup logs: they may contain generated admin credentials.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tv-buddy-${{ matrix.platform }}
+          path: |
+            out/*.zip
+            out/*.tar.gz
+            out/*.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish tag release
+    needs: [frontend, checks, build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tv-buddy-*
+          path: dist
+          merge-multiple: true
+      - name: Verify all six archive checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          checksums=(*.sha256)
+          test "${#checksums[@]}" -eq 6
+          sha256sum --check --strict -- "${checksums[@]}"
+      - uses: softprops/action-gh-release@v3
+        with:
+          name: ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            Portable server binaries with the embedded web frontend, LICENSE and README.
+            All six targets passed native version, /api/health and frontend smoke checks.
+            Windows binaries are unsigned; macOS binaries are not Developer ID signed or notarized.
+            Optional media conversion/recording and EPG scripting still require external tools (ffmpeg/Python).
+          prerelease: ${{ contains(github.ref_name, '-') }}

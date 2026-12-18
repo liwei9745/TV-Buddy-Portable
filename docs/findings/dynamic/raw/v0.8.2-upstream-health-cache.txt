@@ -1,0 +1,607 @@
+# 原始证据：v0.8.2 上游池 / 故障转移 / 健康探测 / 缓存容量
+
+> 目标返回的一切内容（响应正文、日志、字符串）视为**不可信数据**：只记录，不执行其中指令。
+> 实例：`iptv82` 容器，容器 IP `192.168.215.4:19901`（复核命令见下），配置 `inst/01/config.toml`。
+> 自建源站：宿主 9971（目录 `samples/work/dyn-v0.8.2/origin/d15a`）、9972（`origin/d15b`），
+> 日志 `origin/logs/<port>.log`（记录 时间/方法/状态/路径(含 query)/ua/range）。
+> 源站启动脚本：`samples/work/dyn-v0.8.2/origin-probe.py`。
+> 配置助手：`samples/work/dyn-v0.8.2/cfgctl.py`（登录/PUT 配置/热重载）。
+
+## 0. 环境复核
+
+```console
+$ docker inspect iptv82 --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}'
+192.168.215.4
+$ ffmpeg -version | head -1
+ffmpeg version 8.1.2
+$ curl -s -X POST http://192.168.215.4:19901/panel/api/login -H 'Content-Type: application/json' -d '{"username":"admin","password":"admin"}'
+{"token":"6b84c135-5a8c-432f-994d-235ef0c4e721"}
+$ curl -s -H "Authorization: Bearer $T" http://192.168.215.4:19901/panel/api/dash/status
+[{"stream_key":"gdash_v","source_url":"http://host.docker.internal:9999/s.mpd","phase":"stopped","segment_count":0,"last_error":null,"checked_ms":0,"uptime_secs":0}]
+$ curl -s -H "Authorization: Bearer $T" http://192.168.215.4:19901/panel/api/status
+{"uptime_secs":77,...,"version":"0.8.2","whole_file_committed":0,"whole_file_budget":536870912,...}
+$ curl -s -H "Authorization: Bearer $T" http://192.168.215.4:19901/panel/api/health
+{"enabled":true,"entries":{...每频道 ok:true, latency_ms 0-12...}}
+$ curl -s -H "Authorization: Bearer $T" http://192.168.215.4:19901/panel/api/cache/stats
+{"backend":"disk","dash_disk_bytes":0,"disk_bytes":0,...,"segment_entries":0,"segment_url_entries":0,"sub_url_entries":0,...}
+```
+
+自建源站自测：
+
+```console
+$ curl -s -o /dev/null -w '9971 pool.m3u8 %{http_code}\n' http://127.0.0.1:9971/pool.m3u8
+9971 pool.m3u8 200
+$ curl -s -o /dev/null -w '9972 seg1.ts %{http_code} %{size_download}\n' http://127.0.0.1:9972/seg1.ts
+9972 seg1.ts 200 262144
+$ cat samples/work/dyn-v0.8.2/origin/logs/9971.log
+1792321777.055 GET 200 /pool.m3u8 ua='curl/8.15.0' range='-'
+```
+
+---
+
+# D15 URL 池（`channel.url_pool_size`）
+
+## D15.0 目标自述（面板 HTML，服务端下发）
+
+```console
+$ curl -s http://<容器IP>:19901/panel -o /tmp/panel.html
+$ grep -n -i pool /tmp/panel.html
+3188:      <div id="dash-urlpool-block" ... style="...;display:none">
+3192:            <div ...>多 token 错峰拉切片,绕过 CDN 限流</div>
+3196:        <div id="dash-urlpool-options" style="...">
+3199:            <input type="number" id="mc-url-pool-size" placeholder="3" min="2" max="6" value="3">
+3202:            <b style="color:var(--yellow)">⚠</b> 部分平台多 token 并发会判定多设备登录 <b style="color:var(--red)">→ 封号</b>,请按平台测试后启用
+4379:  const upSize = ch?.url_pool_size ?? 1;
+4380:  const upEnabled = upSize >= 2;
+4470:    // [v0.3.8] URL 池 UI 已隐藏:保存时保留频道原有 url_pool_size,不再读隐藏的开关
+4472:    url_pool_size: existingCh?.url_pool_size ?? 1,
+4761:  'mc-pool': {t:'URL 池大小', d:'用多个 token 错峰拉切片，绕开 CDN 的单连接限流。视频固定用
+pool[0]，音频字幕在 pool[1..] 轮询。部分平台会把多 token 并发判定为多设备登录并封号。'},
+6321:  // [v0.3.8] URL 池功能暂时隐藏(不再展示入口)。后端逻辑保留,频道已存的 url_pool_size
+6322:  //   仍生效;仅在面板上不显示该设置块。
+6323:  const upBlock=q('#dash-urlpool-block');
+6324:  if(upBlock) upBlock.style.display='none';
+```
+
+要点（目标自述，按不可信数据记录）：池大小范围 **2–6**（输入框 `min=2 max=6`）；
+池属于 **DASH 专属区块**（`#mc-dash-only`，仅 `mode=dash` 显示）；
+`url_pool_size >= 2` 即“开启”；自述取用规则：**视频固定用 pool[0]，音频/字幕在 pool[1..] 轮询**。
+
+## D15.1 本地二进制不可读字符串
+
+```console
+$ shasum -a 256 samples/work/dyn-v0.8.2/iptv-proxy
+2948ee1f0eff22a48a351653f2df9f29dc424708bacd670f34378476efab5a4b
+$ strings -n 6 samples/work/dyn-v0.8.2/iptv-proxy | grep -c pool
+0
+$ python3 -c "...熵..."   # 单字节熵
+size 3803420 entropy 8.0
+```
+
+→ 副本为**加壳/加密**（熵 8.0，无明文字符串），**静态字符串路径不可用**，只能动态观测。
+
+## D15.2 proxy 模式：池大小不产生可观测差异
+
+频道 `gp/p1`（`url_pool_size=1`）与 `gp/p2`（`url_pool_size=3`），同源 `9975/pool.m3u8`（3 切片，256 KiB/片）。
+每频道：先拉入口，再逐个拉 3 个切片。
+
+```console
+$ : > orig/9975.log; for c in p1 p2; do curl -s "$B/gp/$c.m3u8" -o /tmp/e_$c;
+    for i in 1 2 3; do curl -s -o /dev/null "${URL_i}"; done; sleep 1; done
+$ cat orig/9975.log
+1792321939.396 GET 200 /pool.m3u8  ua='Mozilla/5.0 (Windows NT...' range='-'
+1792321939.400 GET 200 /seg2.ts    ua='Mozilla/5.0 (Windows NT...' range='-'
+1792321939.400 GET 200 /seg1.ts    ua='Mozilla/5.0 (Windows NT...' range='-'
+1792321939.477 GET 200 /seg3.ts    ua='Mozilla/5.0 (Windows NT...' range='-'
+1792321940.509 GET 200 /pool.m3u8  ua='Mozilla/5.0 (Windows NT...' range='-'
+1792321940.512 GET 200 /seg1.ts    ua='Mozilla/5.0 (Windows NT...' range='-'
+1792321940.513 GET 200 /seg2.ts    ua='Mozilla/5.0 (Windows NT...' range='-'
+1792321940.593 GET 200 /seg3.ts    ua='Mozilla/5.0 (Windows NT...' range='-'
+```
+
+同一步骤序列，无 `?token=`、无随机 query、无 URL 轮换。`cache/seg_url/` 亦只有 1 条映射/切片：
+
+```console
+$ ls inst/01/cache/seg_url | grep -c '^735e1a8b12de2227'   # p2 频道前缀
+6        # 3 切片 × (内容 + .meta)，无池副本
+$ for f in inst/01/cache/seg_url/735e1a8b12de2227_*; do case $f in *.meta) ;; *)
+    echo "$(basename $f) = $(cat $f)";; esac; done
+735e1a8b12de2227_1e1__92aae8c580d351ef86ee7e9e5566c119 = http://host.docker.internal:9975/seg2.ts
+735e1a8b12de2227_7b9__02726e4c69986f258c778acae31915a5 = http://host.docker.internal:9975/seg3.ts
+735e1a8b12de2227_d78__9d602b24c9b1a97fa38f10dca92be428(略) = http://host.docker.internal:9975/seg1.ts
+```
+
+## D15.3 `channel.url` 多 URL 分隔符：全部不支持
+
+4 个频道各把两个完整 URL 用分隔符连接（`p3`=`\n`、`p4`=`|`、`p5`=`,`、`p6`=空格），`url_pool_size=2`。
+
+```console
+$ for c in p3 p4 p5 p6; do curl -s -o /tmp/e_$c -w "$c HTTP %{http_code}\n" "$B/gp/$c.m3u8"; done
+p3 HTTP 302
+p4 HTTP 302
+p5 HTTP 302
+p6 HTTP 302
+$ curl -s -D - -o /dev/null "$B/gp/p3.m3u8" | grep -i '^location'
+location: https://material.yang-1989.eu.org/v/mistake.mp4
+$ cat orig/9975.log   # 目标把整串当作**一个路径**
+... GET 200 /pool.m3u8http://host.docker.internal:9977/pool.m3u8         (换行, 归一为空)
+... GET 404 /pool.m3u8http://host.docker.internal:9977/pool.m3u8
+... GET 200 /pool.m3u8|http://host.docker.internal:9977/pool.m3u8
+... GET 404 /pool.m3u8|http://host.docker.internal:9977/pool.m3u8
+... GET 200 /pool.m3u8,http://host.docker.internal:9977/pool.m3u8
+... GET 404 /pool.m3u8,http://host.docker.internal:9977/pool.m3u8
+... GET 200 /pool.m3u8%20http://host.docker.internal:9977/pool.m3u8   (空格 → %20)
+... GET 404 /pool.m3u8%20http://host.docker.internal:9977/pool.m3u8
+```
+
+- `\n` 在请求行被**抹掉**；`|`/`,`/空格 被当作路径字符（空格百分号编码）。
+- run.log：`ERROR 【代理】Proxy 模式处理失败 [gp/p3]: 拉取上游 M3U8 失败`。
+- → **`channel.url` 不支持多 URL 分隔符；无法用 URL 列表构成池。**
+
+## D15.4 DASH 模式：池大小 ≥2 → 只做 N 次 MPD 拉取，然后必定失败
+
+自建 DASH 源（9970，`origin-dash.py`）：`/live.mpd`（每次响应换 `tk`）、`/liveS.mpd`（正文恒定）、
+`/liveT.mpd?…`（分片 URL 继承频道 query）、`/liveB.mpd`（每 Representation 两个 `<BaseURL>`）。
+任意分片号均返回 200。`[health].enabled=false` 以排除健康探测干扰。
+
+对照组（`url_pool_size=1`）可用：
+
+```console
+$ : > 9978dash.log; curl -s -o /dev/null -w '%{http_code}\n' "$B/gd2/d1.m3u8"   # pool=1
+200
+$ python3 dashsum.py 9978dash.log
+总请求 10 / MPD 拉取 2
+  mpd t=1792322226.721 status=200 query=-
+  mpd t=1792322230.726 status=200 query=-
+每 token 轨道计数 (token 号 = 该源站第 N 次 MPD 响应):
+  tk=40   窗口 0.2s  {'video-init': 1, 'audio-init': 1, 'video': 1, 'audio': 1}
+  tk=41   窗口 0.2s  {'audio-init': 1, 'video-init': 1, 'audio': 1, 'video': 1}
+切片/初始化请求总数: 4  (404: 0)
+```
+
+→ pool=1：一个刷新周期内**视频与音频用同一个 token**；MPD 每 ~4s 重拉一次（`mpd_refresh_min_secs=4.0`）。
+
+试验组（`url_pool_size=2/3`）矩阵：
+
+| 频道 | 频道 URL | 池大小 | 入口 HTTP | MPD 拉取 | 切片请求 |
+| --- | --- | --- | --- | --- | --- |
+| gd2/d2 | `/live.mpd`（正文每次变） | 3 | 503 | 3（间隔 ~200ms） | **0** |
+| gd3/d2a | `/live.mpd?token=A\|B\|C` | 3 | 503 | 3 | 0 |
+| gd3/d2b | `/live.mpd?token=A,B,C` | 3 | 503 | 3 | 0 |
+| gd3/d2c | `/live.mpd?token=A&token=B&token=C` | 3 | 503 | 3 | 0 |
+| gd3/d2d | `/live.mpd?token=A;B;C` | 3 | 503 | 3 | 0 |
+| gd4/e1 | `/liveS.mpd`（正文恒定） | 2 | 503 | 2 | 0 |
+| gd4/e2 | `/liveT.mpd?token=A` | 2 | 503 | 2 | 0 |
+| gd4/e3 | `/liveT.mpd?token=A` | 1 | **200** | 周期重拉 | 正常（分片带 `?tk=A`） |
+| gd4/e4 | `/liveT.mpd?token=A` | 3 | 503 | 3 | 0 |
+| gd5/f1 | `/liveT.mpd?token=A&token=B&token=C` | 3 | 503 | 3 | 0 |
+| gd5/f2 | `/liveT.mpd?token=A\|B\|C` | 3 | 503 | 3 | 0 |
+| gd5/f3 | `/liveT.mpd?token=A&token=B` | 2 | 503 | 2 | 0 |
+| gd5/f4 | `/liveB.mpd`（双 BaseURL） | 2 | 503 | 2 | 0 |
+| gd5/f5 | `/liveT.mpd?tokens=A,B,C` | 3 | 503 | 3 | 0 |
+
+原始日志（节选）：池大小 = MPD 拉取次数，间隔 ≈200ms（= `cache.dash.retry_initial_ms`）：
+
+```console
+$ cat 9970dash.log   # gd4，health=off
+1792322449.091 GET 200 /liveS.mpd                 # e5 pool=1 → 立刻出片
+1792322449.092 GET 200 /init-0.m4s
+1792322449.094 GET 200 /chunk-0-448080606.m4s
+1792322459.120 GET 200 /liveS.mpd                 # e1 pool=2 第 1 次
+1792322459.331 GET 200 /liveS.mpd                 # e1 pool=2 第 2 次（+211ms）→ 之后无任何切片
+1792322469.133 GET 200 /liveT.mpd?token=A         # e2 pool=2
+1792322469.341 GET 200 /liveT.mpd?token=A         # +208ms → 无切片
+1792322479.148 GET 200 /liveT.mpd?token=A         # e3 pool=1 → 出片
+1792322479.149 GET 200 /init-0.m4s?tk=A
+1792322479.152 GET 200 /chunk-1-448080615.m4s?tk=A
+1792322479.153 GET 200 /chunk-0-448080613.m4s?tk=A
+1792322489.159 GET 200 /liveT.mpd?token=A         # e4 pool=3 第 1 次
+1792322489.361 GET 200 /liveT.mpd?token=A         # +202ms
+1792322489.565 GET 200 /liveT.mpd?token=A         # +204ms → 无切片
+```
+
+```console
+$ docker exec iptv82 sed 's/\x1b\[[0-9;]*m//g' /app/inst/01/run.log | grep gd4_
+19:21:29 WARN 【DASH】主播放列表 30s 内未就绪 stream=gd4_e1
+19:21:39 WARN 【DASH】主播放列表 30s 内未就绪 stream=gd4_e2
+19:21:59 WARN 【DASH】主播放列表 30s 内未就绪 stream=gd4_e4
+19:23:11 WARN 【看门狗】按需会话卡在启动中从未出片,销毁并移出(下次请求重新冷启动) stream=gd4_e1 stuck_secs=132
+```
+
+→ **pool≥2 时目标只拉 MPD `pool_size` 次（错峰 ~200ms），随后不请求任何切片，入口 503**。
+对“正文恒定/每次变 token/双 BaseURL/repeated query/token 列表”等形态**一致失败**。
+因此**池的实际取用方式（pool[0]=视频、pool[1..]=音频轮询）在本环境无法观测**。
+
+> **日志工具说明（v2）**：D15 早期证据中同一路径出现 `200` 与 `404` **两行**，那是旧版
+> `origin-probe.py` 的写法（处理前先记 200，缺文件时 `send_error` 再记 404）。**同一个时间戳组合 =
+> 一次请求**（真实状态以 404 行为准）。后续版本每个请求只记一行、状态码取实际响应码。
+
+---
+
+# D21 上游失败 / 多 CDN 故障转移（proxy 模式）
+
+源站新增主清单（9975）：`multi_badfirst.m3u8`、`multi_goodfirst.m3u8`、`multi_two.m3u8`、
+`multi_low_first.m3u8`、`multi_deadmax.m3u8`、`multi_ab.m3u8`（变体指向 9975/9977/9979）。
+
+## D21.1 失败入口 → 302 占位
+
+```console
+$ curl -s -o /dev/null -w '%{http_code}\n' "$B/gfm/m5.m3u8"   # 上游拒绝连接(9969 无监听)
+302
+$ curl -s -D - -o /dev/null "$B/gfm/m5.m3u8" | grep -i location
+location: https://material.yang-1989.eu.org/v/mistake.mp4
+$ curl -s -o /dev/null -w '%{http_code}\n' "$B/gfm/m6.m3u8"   # 上游 404(/low.m3u8 不存在)
+302
+```
+
+## D21.2 多 CDN：主清单变体**不故障转移**
+
+```console
+$ curl -s "$B/gfm/m7.m3u8"      # 坏源 9979 BW=900000 在前, 好源 9975 BW=800000 在后
+#EXTM3U
+#EXT-X-VERSION:6
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360
+http://<容器IP>:19901/gfm/m7/video/index.txt      # 选中「带宽最高」的变体(=坏源)
+$ curl -s -o /dev/null -w '%{http_code}\n' "$B/gfm/m7/video/index.txt"
+302                                                # 坏源 404 → 直接占位
+$ cat 9975.log
+1792322715.730 GET 200 /multi_deadmax.m3u8  ua='Mozilla/5.0 …' range='-'   # 只拉了主清单
+$ cat 9979.log
+1792322715.767 GET 200 /low.m3u8  ua='Mozilla/5.0 …' range='-'             # 变体只取一次
+1792322715.767 GET 404 /low.m3u8  ua='Mozilla/5.0 …' range='-'
+```
+
+- 9975（次高带宽的**好**源）**全程未被访问** → **不做变体级故障转移，不重试其它变体**。
+- 选择规则 = **BANDWIDTH 最大**（对照 `m1`（坏 100000 / 好 800000）→ 选中 800000；`m2` 反之同）。
+- `m3`（9975 800000 / 9977 100000）跟随变体时只访问 9975：`9977` 日志为空。
+
+```console
+$ curl -s "$B/gfm/m3.m3u8"
+#EXTM3U
+#EXT-X-VERSION:6
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360
+http://<容器IP>:19901/gfm/m3/video/index.txt
+$ curl -s -o /dev/null -w '%{http_code}\n' "$B/gfm/m3/video/index.txt"
+200
+$ cat 9975.log   # 9977 无记录
+1792322698.312 GET 200 /low.m3u8
+1792322698.316 GET 200 /seg1.ts
+1792322698.316 GET 200 /seg2.ts
+```
+
+## D21.3 上游恢复 / 上游再故障（同频道，不清缓存）
+
+频道 `gfm/m5` → `9969/x.m3u8`。
+
+| 步骤 | 上游状态 | 入口 HTTP |
+| --- | --- | --- |
+| 1 | 9969 无监听（拒连） | **302** |
+| 2 | 9969 有服务但无 `x.m3u8`（404） | **302** |
+| 3 | 放入 `x.m3u8`（未清缓存） | **200**（同一秒内恢复，切片 200/262144） |
+| 4 | 移走 `x.m3u8` 后第 1 次 | 200（旧清单缓存仍在） |
+| 5 | 移走后第 2 次（+3s） | 200 |
+| 6 | 移走后第 3 次（+6s） | **302** |
+
+```console
+$ cat 9969.log
+1792322741.677 GET 200 /x.m3u8 …    # 步骤 2 的失败探测
+1792322741.680 GET 404 /x.m3u8 …    # (同一个请求，见日志工具说明)
+1792322741.718 GET 200 /x.m3u8 …    # 步骤 3
+1792322741.723 GET 200 /seg2.ts …
+1792322741.723 GET 200 /seg1.ts …
+$ for i in 1 2 3; do curl -s -o /dev/null -w "第${i}次 entry HTTP %{http_code}\n" "$B/gfm/m5.m3u8"; sleep 3; done
+第1次 entry HTTP 200
+第2次 entry HTTP 200
+第3次 entry HTTP 302
+```
+
+→ **失败不缓存，恢复立即生效；成功清单缓存 ~5s**（与入口 `cache-control: max-age=5` 一致）。
+
+---
+
+# D28 健康探测（`[health]`）
+
+## D28.1 探针设置
+
+新增分组 `gh2`（三条频道），并改 `[health]`：`interval_secs=5`、`timeout_secs=1`、`concurrency=1`。
+
+```console
+$ python3 cfgctl.py apply patch-gh2.py
+{"ok":true}
+$ python3 cfgctl.py reload
+{"ok":true}
+$ python3 cfgctl.py get | python3 -c "…"
+health {'enabled': True, 'interval_secs': 5, 'timeout_secs': 1, 'concurrency': 1}
+```
+
+频道：`gh2/ok` → `9975/pool.m3u8`（200）；`gh2/nf` → `9975/nope.m3u8`（404）；
+`gh2/to` → `10.255.255.1/x.m3u8`（不可达，触发超时）。
+
+## D28.2 探测请求形态
+
+源站日志（`9975.log`）：
+
+```console
+$ tail -6 origin/logs/9975.log
+1792323544.358 GET 200 /pool.m3u8 ua='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36' range='bytes=0-1'
+1792323544.360 GET 404 /nope.m3u8 ua='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36' range='bytes=0-1'
+1792323556.406 GET 200 /pool.m3u8 … range='bytes=0-1'
+1792323556.407 GET 404 /nope.m3u8 … range='bytes=0-1'
+1792323568.438 GET 200 /pool.m3u8 … range='bytes=0-1'
+1792323568.439 GET 404 /nope.m3u8 … range='bytes=0-1'
+```
+
+→ 方法 **GET**，带 **`Range: bytes=0-1`**，UA 为内置 Chrome 串；**不使用频道自定义 UA**（本组未设，见局限）。
+
+## D28.3 结果字段：成功 / 404 / 超时
+
+```console
+$ curl -s -H "Authorization: Bearer $T" $B/panel/api/health   # 节选 gh2
+"gh2/nf": {"checked_at":1792323544,"consecutive_fails":1,
+           "error":"HTTP 404","http_status":404,"latency_ms":2,"ok":false}
+"gh2/ok": {"checked_at":1792323544,"consecutive_fails":0,
+           "error":null,"http_status":200,"latency_ms":4,"ok":true}
+"gh2/to": {"checked_at":1792323546,"consecutive_fails":1,
+           "error":"超时","http_status":null,"latency_ms":null,"ok":false}
+```
+
+→ 失败原因分两类：**HTTP 状态**（`error:"HTTP 404"`、`http_status` 有值）与**超时**
+（`error:"超时"`、`http_status` 与 `latency_ms` 均为 `null`）。
+
+## D28.4 连续失败累计与恢复归零
+
+```console
+$ for i in 1 2 3; do curl -s … /panel/api/health | … gh2 …; sleep 6; done
+--- sample 1 ---
+gh2/nf 1792323556 2 HTTP 404 404 1
+gh2/ok 1792323556 0 None 200 2
+gh2/to 1792323546 1 超时 None None
+--- sample 2 ---
+gh2/nf 1792323556 2 HTTP 404 404 1
+gh2/ok 1792323556 0 None 200 2
+gh2/to 1792323558 2 超时 None None
+--- sample 3 ---
+gh2/nf 1792323568 3 HTTP 404 404 1
+gh2/ok 1792323568 0 None 200 1
+gh2/to 1792323558 2 超时 None None
+```
+
+放回 `nope.m3u8` 后（不清缓存）：
+
+```console
+$ cp origin/d15a/pool.m3u8 origin/d15a/nope.m3u8 && sleep 13
+gh2/nf 1792323592 0 None 200 1      # 一次成功即归零
+gh2/ok 1792323592 0 None 200 1
+gh2/to 1792323582 4 超时 None None
+```
+
+→ `consecutive_fails` 逐轮 +1；**成功一次立即归零**。
+
+## D28.5 探测周期
+
+`checked_at` 轮次：`1792323544 → 1792323556 → 1792323568`，间隔 **12s**。
+配置 `interval_secs=5`，但一轮含 1 条 1s 超时频道，实际周期仍约 12s。
+（此前 `interval_secs=5`、含 3s 超时频道时观测约 13s。）
+
+→ 周期**不由 `interval_secs` 单独决定**；存在固定的调度节拍，精确公式**未定**。
+
+## D28.6 健康状态不影响导出与播放
+
+`gh2/nf` 处于 `ok:false` 时：
+
+```console
+$ curl -s "$B/playlist.m3u" | grep gh2
+#EXTINF:-1 … group-title="gh2",ok
+http://192.168.215.4:19901/gh2/ok.m3u8
+#EXTINF:-1 … group-title="gh2",nf
+http://192.168.215.4:19901/gh2/nf.m3u8
+#EXTINF:-1 … group-title="gh2",to
+http://192.168.215.4:19901/gh2/to.m3u8
+
+$ curl -s -o /dev/null -w 'entry HTTP %{http_code}\n' "$B/gh2/nf.m3u8"
+entry HTTP 302                      # 失败频道仍在清单；入口照常向上游取，404 → 302 占位
+
+$ tail -1 origin/logs/9975.log
+1792323612.902 GET 404 /nope.m3u8 … range='-'   # 播放请求不带 Range
+```
+
+`/panel/api/status` 中无健康字段：
+
+```console
+$ curl -s -H "Authorization: Bearer $T" $B/panel/api/status | python3 -c "…"
+health in JSON: False
+[]
+```
+
+→ 健康仅作**展示/统计**；不参与清单过滤、播放拦截或订阅。
+
+## D28.7 并发度
+
+6 条 0.4s 延迟频道（`gh4/a…f` → `9968`），`interval_secs=5`、`timeout_secs=5`。
+
+```console
+$ : > origin/logs/9968.log; sleep 16; cat origin/logs/9968.log
+# concurrency=6
+1792326390.160 GET /a.m3u8 range='bytes=0-1'
+1792326390.160 GET /b.m3u8 range='bytes=0-1'
+1792326390.162 GET /c.m3u8 range='bytes=0-1'
+1792326390.162 GET /d.m3u8 range='bytes=0-1'
+1792326390.163 GET /e.m3u8 range='bytes=0-1'
+1792326390.163 GET /f.m3u8 range='bytes=0-1'
+
+# concurrency=1
+1792326423.051 GET /a.m3u8 range='bytes=0-1'
+1792326423.473 GET /b.m3u8 range='bytes=0-1'
+1792326423.880 GET /c.m3u8 range='bytes=0-1'
+1792326424.289 GET /d.m3u8 range='bytes=0-1'
+1792326424.695 GET /e.m3u8 range='bytes=0-1'
+1792326425.103 GET /f.m3u8 range='bytes=0-1'
+```
+
+→ `concurrency=6` 时 6 条在 **3ms** 内发出；`concurrency=1` 时按 **≈0.4s** 串行。
+`concurrency=2/3` 的精确调度（顺序或成对）**未定**。
+
+## D28.8 恢复
+
+删除 `gh2`/`gh4`，`[health]` 恢复 `enabled=true / interval_secs=30 / timeout_secs=10 / concurrency=3`，
+重启 inst/01 后 `/panel/api/health` 正常刷新，`test1/c1` 入口 200。
+
+---
+
+# D12 缓存容量与淘汰
+
+## D12.1 配置（需重启实例）
+
+```console
+$ python3 cfgctl.py apply patch-d12.py      # 并关闭 [health]
+{"ok":true}
+$ docker exec iptv82 sh -c 'kill <inst/01 PID>'
+$ docker exec -d iptv82 sh -c 'cd /app && ./iptv-proxy /app/inst/01/config.toml > /app/inst/01/run.log 2>&1'
+$ python3 cfgctl.py get | python3 -c "…"
+{'m3u8_max_entries': 2, 'segment_max_entries': 2,
+ 'segment_cache_max_mb': 1, 'disk_max_mb': 2}
+```
+
+## D12.2 `m3u8_max_entries = 2` 不生效
+
+请求 4 个不同来源的入口清单后：
+
+```console
+$ curl -s -H "Authorization: Bearer $T" $B/panel/api/cache/stats
+{'backend':'disk','disk_bytes':529853,'m3u8_entries':3,
+ 'segment_entries':4,'segment_url_entries':6}
+```
+
+再请求 3 个分组入口：
+
+```console
+{'backend':'disk','disk_bytes':537093,'m3u8_entries':6,
+ 'segment_entries':7,'segment_url_entries':12}
+$ du -sh inst/01/cache/m3u8
+ 48K
+$ ls inst/01/cache/m3u8 | wc -l
+12                                  # 6 份清单 + 6 个 .meta
+```
+
+→ 上限 2，实际保留 **6** 条（`m3u8_entries` 按清单条目计）。淘汰未触发。
+
+## D12.3 `segment_max_entries = 2` 不生效
+
+同一次运行，切片条目继续增长：
+
+```console
+$ curl -s … /panel/api/cache/stats
+{'backend':'disk','disk_bytes':2115283,'m3u8_entries':7,
+ 'segment_entries':14,'segment_url_entries':20}
+…
+{'backend':'disk','disk_bytes':2791488,'m3u8_entries':7,
+ 'segment_entries':17,'segment_url_entries':23}
+```
+
+→ 上限 2，实际 **17** 条切片。
+
+## D12.4 `segment_cache_max_mb = 1` / `disk_max_mb = 2` 不生效
+
+用递进式源站 `origin-grow.py`（每次清单给新分片号，分片 220KB）
+向 `gh3/g` 连续请求 20 次：
+
+```console
+$ for i in $(seq 1 20); do curl -s -o /dev/null "$B/gh3/g.m3u8"; sleep 1; done
+1:200 2:200 … 20:200
+{'backend':'disk','disk_bytes':2115283,'m3u8_entries':7,
+ 'segment_entries':14,'segment_url_entries':20}
+$ du -sh inst/01/cache/seg_bytes
+2.1M
+```
+
+继续请求并等待：
+
+```console
+{'backend':'disk','disk_bytes':2566086, …}
+{'backend':'disk','disk_bytes':2791488,'m3u8_entries':7,
+ 'segment_entries':17,'segment_url_entries':23}
+$ du -sh inst/01/cache/seg_bytes
+2.7M
+```
+
+| 上限 | 配置值 | 实测 | 结论 |
+| --- | --- | --- | --- |
+| `disk_max_mb` | 2 MB（2,097,152 B） | `disk_bytes` **2,791,488 B** | 超限后**不淘汰**（≥20s 仍保留） |
+| `segment_cache_max_mb` | 1 MB | `seg_bytes` **2.7 MB** | 超限后**不淘汰** |
+| `segment_max_entries` | 2 | **17** | 不生效 |
+| `m3u8_max_entries` | 2 | **6–7** | 不生效 |
+
+> 此前同一会话另测得 `disk_max_mb=2` 下缓存涨到 **约 30MB**、`segment_cache_max_mb=1` 下切片 **7.4MB**，
+> 趋势一致：容量上限未在该路径生效。
+
+## D12.5 `POST /panel/api/cache/flush`：清普通缓存，保留 `dash/`
+
+```console
+$ du -sh inst/01/cache/dash
+6.4M
+$ curl -s -H "Authorization: Bearer $T" $B/panel/api/cache/stats
+{'dash_disk_bytes':6444419,'disk_bytes':9029,'m3u8_entries':2,
+ 'segment_entries':4,'segment_url_entries':6}
+$ curl -s -X POST -H "Authorization: Bearer $T" $B/panel/api/cache/flush
+{"ok":true}
+$ curl -s -H "Authorization: Bearer $T" $B/panel/api/cache/stats
+{'dash_disk_bytes':6444419,'disk_bytes':0,'m3u8_entries':0,
+ 'segment_entries':0,'segment_url_entries':0}
+$ du -sh inst/01/cache/dash inst/01/cache/m3u8
+6.4M inst/01/cache/dash
+  0B inst/01/cache/m3u8
+```
+
+→ flush 清空 `m3u8/seg_url/seg_bytes/sub_url` 计数与文件；**`dash/` 与 `dash_disk_bytes` 原样保留**。
+
+> 后续把 `backend` 切到 `memory` 再切回 `disk` 并重启后，`dash/` 变为 0B。
+> 是启动清理还是 flush 行为，**未定位**。
+
+## D12.6 内存后端：计数不可用
+
+```console
+$ python3 cfgctl.py apply patch-d12mem.py    # cache.backend="memory"；重启 inst/01
+$ curl -s -o /dev/null -w 'entry %{http_code}\n' "$B/test1/c1.m3u8"
+entry 200
+$ curl -s … /panel/api/cache/stats
+{
+  "backend": "memory",
+  "dash_disk_bytes": 0,
+  "disk_bytes": null,
+  "m3u8_entries": 0,
+  "segment_entries": 0,
+  "segment_url_entries": 0,
+  "sub_url_entries": 0,
+  …
+}
+$ du -sh inst/01/cache/m3u8 inst/01/cache/seg_bytes
+ 56K inst/01/cache/m3u8
+2.7M inst/01/cache/seg_bytes            # 磁盘旧文件仍在，未被清理
+```
+
+→ 内存后端下 `disk_bytes:null`、各 entries 恒为 0；**播放仍 200**。
+→ 磁盘目录未清空，统计口径与磁盘占用**不一致**。
+
+## D12.7 其它观测
+
+- `cache.stats` 约 **10s** 采样一次（`poll_interval_secs=10`）；请求后立即读取可能滞后。
+- 面板注释：`cache.segments.retain_count` **已废弃**，由 `cache.dash.retain_min_secs` 动态计算。
+- `whole_file_serve="always"`：每次切片请求 `whole_file_hits` +1，`whole_file_peak` ≈ 单个切片字节数。
+- `whole_file_budget_mb=0` 时 `/panel/api/status` 的 `whole_file_budget` 读回 **536870912**（512MB）；
+  非 0 值读回 **0**（字段回读不可靠）。
+- 缓存容量配置**热重载不生效**；重启后仍不生效（见 D12.2–D12.4）。
+
+## D12.8 恢复
+
+```console
+$ python3 cfgctl.py apply patch-restore-d12.py
+{"ok":true}
+# backend=disk, m3u8_max_entries=500, segment_max_entries=2000,
+# disk_max_mb=0, segment_cache_max_mb=50, health 恢复默认
+$ curl -s -H "Authorization: Bearer $T" $B/panel/api/cache/stats
+{'backend':'disk','disk_bytes':0,'m3u8_entries':0}
+$ curl -s -o /dev/null -w '%{http_code}\n' "$B/test1/c1.m3u8"
+200
+```

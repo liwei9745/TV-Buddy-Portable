@@ -1,0 +1,50 @@
+# TV Buddy 的 Compose 部署文件。使用已发布镜像，不在本地构建。
+# 生产环境请固定版本 tag。镜像不含 ffmpeg 与 python3。
+#
+# 启动：docker compose up -d
+# 日志：docker compose logs -f
+# 初始口令：docker compose exec tv-buddy cat /data/cache/admin_initial_credentials.txt
+
+name: tv-buddy
+
+services:
+  tv-buddy:
+    image: hason666/tv-buddy:latest
+    container_name: tv-buddy
+    restart: unless-stopped
+    # 回收子进程（ffmpeg、python3 等）。
+    init: true
+    ports:
+      - "${TV_BUDDY_PORT:-9900}:9900"
+    environment:
+      # 容器时区。影响本地时间。默认 Asia/Shanghai。
+      # 业务时间仍由配置项 server.timezone_offset_hours 决定。
+      TZ: ${TZ:-Asia/Shanghai}
+      # 仅首次启动生效。留空则生成随机口令。
+      TV_BUDDY_INITIAL_PASSWORD: ${TV_BUDDY_INITIAL_PASSWORD:-}
+      # RUST_LOG: tv_buddy=debug
+    # 运行用户。默认是镜像内的 tvbuddy，UID/GID 10001。
+    # 以 root 运行。权限过大。不推荐。
+    # user: "0:0"
+    # 使用其他用户。宿主数据目录必须归该 UID/GID 所有。
+    # user: "${TV_BUDDY_UID:-10001}:${TV_BUDDY_GID:-10001}"
+    volumes:
+      # 数据库、日志、缓存与初始口令都在 /data。
+      # 默认使用命名卷 tv-buddy-data。Docker 初始化空卷。首次启动不需要 chown。
+      # 要改用宿主机目录，设置 TV_BUDDY_DATA。值必须是绝对路径。
+      # 例：TV_BUDDY_DATA=/opt/tv-buddy/data docker compose up -d
+      # 绑定挂载前，创建目录并设置数字属主：
+      #   sudo install -d -o 10001 -g 10001 /opt/tv-buddy/data
+      # tvbuddy 与 10001 只存在于容器内。宿主机不需要创建同名用户。
+      # SELinux 主机：给挂载加 :Z。
+      - ${TV_BUDDY_DATA:-tv-buddy-data}:/data
+    logging:
+      # 限制 Docker 日志占用，避免占满磁盘。
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  tv-buddy-data:
+    name: tv-buddy-data

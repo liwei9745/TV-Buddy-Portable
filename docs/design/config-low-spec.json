@@ -1,0 +1,56 @@
+{
+  "server": {
+    "bind": "[::]:9900",
+    "log_level": "info"
+  },
+  "panel": {
+    "enabled": true
+  },
+  "auth": {
+    "token_enabled": true,
+    "ip_guard_enabled": true
+  },
+  "cache": {
+    "disk_path": "./cache",
+    "limit_mb": 0,
+    "auto_tune": true,
+    "segments": {
+      "per_channel_max": 200
+    },
+    "prefetch": {
+      "enabled": true,
+      "concurrency": 2,
+      "prefetch_limit": 0,
+      "skip_tail": 1
+    },
+    "gc": {
+      "max_age_secs": 1800
+    },
+    "ttl": {
+      "sub_url_secs": 1800,
+      "segment_secs": 0
+    }
+  },
+  "cdn": {
+    "enabled": true,
+    "shared_cache_hits": false,
+    "dont_cache_empty": false,
+    "empty_status": 502
+  },
+  "groups": [
+    {
+      "id": "hk",
+      "name": "香港",
+      "mode": "proxy",
+      "access": "public",
+      "format": "hls",
+      "channels": [
+        {
+          "id": "c1",
+          "name": "示例频道",
+          "url": "https://upstream.example/live.m3u8"
+        }
+      ]
+    }
+  ]
+}
