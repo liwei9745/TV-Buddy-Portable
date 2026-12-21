@@ -10,8 +10,9 @@ const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tvb-desktop-archive-'));
 const extracted = path.join(tempRoot, 'app');
 fs.mkdirSync(extracted);
 
-function powershell(command) {
-  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { stdio: 'inherit', windowsHide: true });
+function extractArchive(source, destination) {
+  const command = '& { param($source, $destination); Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::ExtractToDirectory([IO.Path]::GetFullPath($source), [IO.Path]::GetFullPath($destination)) }';
+  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command, source, destination], { stdio: 'inherit', windowsHide: true });
 }
 
 function required(root, relative) {
@@ -29,9 +30,7 @@ async function waitForExit(child, timeoutMs) {
 
 (async () => {
   const archivePath = path.resolve(archive);
-  const destination = path.resolve(extracted).replaceAll("'", "''");
-  const source = archivePath.replaceAll("'", "''");
-  powershell(`Expand-Archive -LiteralPath '${source}' -DestinationPath '${destination}' -Force`);
+  extractArchive(archivePath, path.resolve(extracted));
   const entries = fs.readdirSync(extracted);
   const appRoot = entries.length === 1 && fs.statSync(path.join(extracted, entries[0])).isDirectory()
     ? path.join(extracted, entries[0])
