@@ -12,19 +12,24 @@
 
 **以 Release 实际附件和对应 Actions 结果为准。** 仓库创建或工作流提交成功，不代表所有平台已经验证通过。没有 Release 时，可等待构建完成，或按下文自行编译。
 
-| 服务端目标 | 架构 | 说明 |
+| Release 附件 | 架构 | 说明 |
 | --- | --- | --- |
-| Windows | x64 | 原生 EXE，浏览器管理 |
-| Windows | ARM64 | 原生 ARM64 构建；若由 x64 runner 交叉编译，只证明构建成功，不代表 ARM64 实机验证 |
-| Linux | x64 / ARM64 | musl 静态链接服务端 |
-| macOS | Intel x64 / Apple Silicon ARM64 | 原生命令行服务端，未做 Apple 签名或公证 |
+| `tv-buddy-<版本>-windows-amd64.zip` | Windows x64 | 命令行服务端 EXE，浏览器管理 |
+| `TV-Buddy-Desktop-windows-x64-<版本>.zip` | Windows x64 | Electron 桌面窗口与托盘，首次配置向导 |
+| `tv-buddy-<版本>-windows-arm64.zip` | Windows ARM64 | 原生 ARM64 服务端构建 |
+| `tv-buddy-<版本>-linux-amd64.tar.gz` / `linux-arm64.tar.gz` | Linux x64 / ARM64 | musl 静态链接服务端 |
+| `tv-buddy-<版本>-macos-amd64.tar.gz` / `macos-arm64.tar.gz` | macOS Intel / Apple Silicon | 原生命令行服务端，未做 Apple 签名或公证 |
+
+Release 中的 Windows 桌面 ZIP 是独立资产；其余附件均为命令行服务端包。桌面包尚未出现在 Releases 时，以实际附件为准。
 
 这里的“跨平台”指上述桌面/服务器操作系统，不包括 Android、iOS、32 位路由器或所有 NAS 型号。NAS 使用前应确认 CPU 架构和运行环境。
 
 ### 服务端与桌面版的区别
 
 - **服务端**：运行 `tv-buddy` / `tv-buddy.exe`，通过浏览器管理；前端已内嵌，不需要安装 Node.js、Rust 或单独数据库服务。
-- **Windows 桌面封装**：Electron 独立窗口、托盘和首次配置向导，是另一种交付形式。服务端压缩包不是 Electron 安装包，也不会自动导入本地桌面版预置的广播频道。
+- **Windows 桌面封装**：Release 中独立的 `TV-Buddy-Desktop-windows-x64-<版本>.zip`，包含 Electron 窗口、托盘、内嵌服务端、Python 运行时和首次配置向导。解压到固定目录后双击 `TV-Buddy.exe`，首次启动会生成本机管理员账号密码并导入广播频道；密码只在首次配置后显示，进入管理面板后应立即修改。
+- 桌面版数据保存在解压目录旁的 `data/`，备份或迁移时需关闭程序并一并保留该目录。关闭窗口会缩到托盘；使用首页或托盘菜单中的“退出”才会停止服务。
+- 服务端压缩包不是 Electron 桌面包，也不会预置桌面版的广播频道。不要同时让桌面版和手动启动的服务端共用同一数据库或监听端口。
 - 不发布开发者本机数据库、初始密码、访问令牌、订阅凭证或缓存。每个新实例自行生成管理员凭据。
 
 ## 能做什么
