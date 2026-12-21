@@ -42,6 +42,8 @@ tests/manual/
 !.env.example
 /desktop/data/
 /desktop/dist*/
-/desktop/build/
 /desktop/node_modules/
 /desktop/vendor/
+/desktop/*.db
+/desktop/*.db-*
+/desktop/**/admin_initial_credentials.txt

@@ -258,9 +258,82 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  desktop:
+    name: Package Windows Electron desktop
+    needs: [frontend, checks]
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build Windows x64 server
+        shell: pwsh
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - name: Prepare verified Python runtime
+        shell: pwsh
+        env:
+          PYTHON_EMBED_URL: https://www.python.org/ftp/python/3.13.12/python-3.13.12-embed-amd64.zip
+          PYTHON_EMBED_SHA256: 76f238f606250c87c6beac75dccd35ee99070a13490555936abb6cb64ecce3d0
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'python-embed.zip'
+          $python = Join-Path $env:RUNNER_TEMP 'tvb-python'
+          Invoke-WebRequest -Uri $env:PYTHON_EMBED_URL -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:PYTHON_EMBED_SHA256) { throw 'Python embedded archive SHA-256 mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $python -Force
+          Copy-Item (Join-Path $python 'python.exe') (Join-Path $python 'python3.exe') -Force
+          & (Join-Path $python 'python.exe') -c 'import ssl,sqlite3,urllib.request,xml.etree.ElementTree'
+      - name: Install and test desktop
+        working-directory: desktop
+        run: npm ci
+      - name: Run desktop tests
+        working-directory: desktop
+        run: npm test
+      - name: Stage and build Electron directory package
+        working-directory: desktop
+        shell: pwsh
+        env:
+          TV_BUDDY_SERVER_BINARY: ${{ github.workspace }}/target/x86_64-pc-windows-msvc/release/tv-buddy.exe
+          TV_BUDDY_PYTHON_DIR: ${{ runner.temp }}/tvb-python
+          TV_BUDDY_ASSETS_DIR: ${{ github.workspace }}/desktop/assets
+          TV_BUDDY_LICENSE: ${{ github.workspace }}/LICENSE
+        run: npm run dist
+      - name: Archive and verify desktop package
+        shell: pwsh
+        env:
+          TV_BUDDY_VERSION: ${{ github.ref_name }}
+        run: |
+          $version = if ($env:GITHUB_REF -like 'refs/tags/*') { $env:GITHUB_REF_NAME.TrimStart('v') } else { 'dev-' + $env:GITHUB_SHA.Substring(0, 12) }
+          $name = "TV-Buddy-Desktop-windows-x64-$version"
+          $archive = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Compress-Archive -Path 'desktop/dist/win-unpacked/*' -DestinationPath $archive -CompressionLevel Optimal
+          node desktop/scripts/verify-archive.cjs $archive
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name.zip" | Set-Content -Path "$archive.sha256" -Encoding ascii
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item $archive out/$name.zip
+          Copy-Item "$archive.sha256" out/$name.zip.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tv-buddy-desktop-windows-x64
+          path: out/*
+          if-no-files-found: error
+          retention-days: 14
+
   publish:
     name: Publish tag release
-    needs: [frontend, checks, build]
+    needs: [frontend, checks, build, desktop]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -272,13 +345,15 @@ jobs:
           pattern: tv-buddy-*
           path: dist
           merge-multiple: true
-      - name: Verify all six archive checksums
+      - name: Verify server and desktop archive checksums
         working-directory: dist
         run: |
           set -euo pipefail
-          checksums=(*.sha256)
-          test "${#checksums[@]}" -eq 6
-          sha256sum --check --strict -- "${checksums[@]}"
+          server_checksums=(tv-buddy-*.sha256)
+          test "${#server_checksums[@]}" -eq 6
+          desktop_checksums=(TV-Buddy-Desktop-*.zip.sha256)
+          test "${#desktop_checksums[@]}" -eq 1
+          sha256sum --check --strict -- "${server_checksums[@]}" "${desktop_checksums[@]}"
       - uses: softprops/action-gh-release@v3
         with:
           name: ${{ github.ref_name }}
@@ -287,8 +362,8 @@ jobs:
           fail_on_unmatched_files: true
           generate_release_notes: true
           body: |
-            Portable server binaries with the embedded web frontend, LICENSE and README.
-            All six targets passed native version, /api/health and frontend smoke checks.
+            Release assets include six portable server archives and a separate Windows x64 Electron desktop ZIP.
+            Server targets passed native version, /api/health and frontend smoke checks; the desktop archive passed clean extraction and Electron shell startup checks.
             Windows binaries are unsigned; macOS binaries are not Developer ID signed or notarized.
             Optional media conversion/recording and EPG scripting still require external tools (ffmpeg/Python).
           prerelease: ${{ contains(github.ref_name, '-') }}

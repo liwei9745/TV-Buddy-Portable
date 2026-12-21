@@ -1,0 +1,20 @@
+{
+  "name": "tv-buddy-desktop",
+  "productName": "TV-Buddy",
+  "version": "1.0.0",
+  "description": "TV-Buddy Windows desktop application",
+  "main": "src/main.js",
+  "author": "TV-Buddy",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "test": "npm run generate-icons && node --test scripts/*.test.cjs",
+    "generate-icons": "node scripts/generate-icon.cjs",
+    "stage": "node scripts/stage.mjs",
+    "dist": "npm run generate-icons && npm run stage && electron-builder --win dir"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  }
+}

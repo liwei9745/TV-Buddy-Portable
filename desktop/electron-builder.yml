@@ -1,0 +1,22 @@
+appId: com.tvbuddy.desktop
+productName: TV-Buddy
+asar: true
+directories:
+  output: dist
+files:
+  - build/icon.png
+  - build/tray-icon.png
+  - src/**
+  - package.json
+win:
+  icon: build/icon.ico
+  target:
+    - dir
+  executableName: TV-Buddy
+extraResources:
+  - from: vendor/tv-buddy.exe
+    to: tv-buddy.exe
+  - from: vendor/python
+    to: python
+  - from: vendor/assets
+    to: assets
